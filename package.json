@@ -1,6 +1,6 @@
 {
   "name": "dsh-1c-bsl-lint",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "description": "Проверка кода 1С (BSL) линтером BSL Language Server через скилл `bsl-lint` для DeepSeek Harness.",
   "type": "module",
@@ -15,7 +15,10 @@
     "assets",
     "docs",
     "locale/*.json",
-    "icon.svg"
+    "icon.svg",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
   ],
   "keywords": [
     "dsh",
