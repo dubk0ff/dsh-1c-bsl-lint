@@ -1,6 +1,6 @@
 {
   "name": "dsh-1c-bsl-lint",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "private": true,
   "description": "Проверка кода 1С (BSL) линтером BSL Language Server через скилл `dsh-1c-bsl-lint` для DeepSeek Harness.",
   "type": "module",
