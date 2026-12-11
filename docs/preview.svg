@@ -8,7 +8,6 @@
   <path d="M52 86h120M52 110h60M52 134h80" stroke="#c9bfa4" stroke-width="2.2" stroke-linecap="round"/>
 
   <rect x="52" y="164" width="106" height="15" rx="3" fill="#fdf0d5"/>
-  <path d="M52 60h132M52 108h104M52 132h68" stroke="#ded3b8" stroke-width="2" stroke-linecap="round" opacity="0"/>
   <path d="M52 172h106" stroke="#d8a531" stroke-width="1.4" stroke-dasharray="4 3"/>
   <line x1="52" y1="158" x2="52" y2="185" stroke="#247bbf" stroke-width="2.4"/>
   <path d="M62 172h86" stroke="#b8a98a" stroke-width="2.2" stroke-linecap="round"/>

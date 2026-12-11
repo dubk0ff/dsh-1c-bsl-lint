@@ -475,14 +475,23 @@ Write-Launcher -ToolDir $resolvedToolDir -LauncherPath $launcherPath
 $samplePath = Write-SampleModule -ToolDir $resolvedToolDir
 
 Write-Step 'Самопроверка'
+Write-Host '    разбирается тестовый модуль sample\Module.bsl — ожидается 0 замечаний' -ForegroundColor DarkGray
 & pwsh -NoProfile -File $launcherPath -Path $samplePath -Details
 $selfTest = $LASTEXITCODE
 Write-Host ''
-if ($selfTest -le 1) {
-    Write-Host 'Установка завершена. Линтер готов к работе.' -ForegroundColor Green
+
+if ($selfTest -eq 0) {
+    Write-Host 'Установка завершена: линтер разобрал тестовый модуль без замечаний.' -ForegroundColor Green
     Write-Host "Запуск: pwsh -NoProfile -File '$launcherPath' -Path '<каталог или файл .bsl>' -Details" -ForegroundColor Green
     exit 0
 }
 
-Write-Error "Самопроверка провалилась (код $selfTest)."
+if ($selfTest -eq 1) {
+    Write-Host 'Установка завершена, но на тестовом модуле есть замечания (см. вывод выше).' -ForegroundColor Yellow
+    Write-Host 'Сам линтер работает: он запустился и построил отчёт. Проверьте вывод на неожиданные ошибки.' -ForegroundColor Yellow
+    Write-Host "Запуск: pwsh -NoProfile -File '$launcherPath' -Path '<каталог или файл .bsl>' -Details" -ForegroundColor Yellow
+    exit 0
+}
+
+Write-Error "Самопроверка провалилась (код $selfTest): линтер не смог разобрать тестовый модуль."
 exit 2

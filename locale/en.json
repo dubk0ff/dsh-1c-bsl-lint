@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "1C BSL linting",
-    "description": "Adds the `bsl-lint` skill: runs BSL Language Server over 1C:Enterprise (BSL) sources to catch syntax errors, standard violations, dead code, query and transaction problems, and to report complexity metrics. The bundle contributes the instructions only; the Java analyzer itself is downloaded once by a script in `.dsh/tools/dsh-1c-bsl-lint` when the skill is first used. Requires a JDK 11 or newer on the machine, and the download needs network access.",
+    "description": "Adds the `bsl-lint` skill, which runs BSL Language Server over 1C:Enterprise (BSL) sources to find syntax errors, standard violations, dead code, query and transaction problems, and to report complexity metrics. Setup is manual: this bundle ships instructions only, not the analyzer. Before first use, install the analyzer once by running `assets/Install-BslLs.ps1` from the plugin package (or ask the agent to run it). It needs a JDK 11 or newer and downloads about 124 MB from GitHub into `~/.dsh/tools/dsh-1c-bsl-lint`.",
     "detail": "docs/DETAIL.md"
   }
 }

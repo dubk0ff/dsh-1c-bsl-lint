@@ -29,6 +29,18 @@ const WHEN_TO_USE = 'Написан или изменён код 1С (BSL); ну
 const RESOURCE_BASE = { kind: 'directory', path: ASSETS_DIR }
 
 /**
+ * Skill precedence rank.
+ *
+ * The registry sorts candidates ascending, so a lower rank wins a duplicate
+ * name. The filesystem provider's user root (`<dshHome>/skills`) uses 400, and
+ * this bundle must beat it: a user who installs the plugin expects the plugin's
+ * own `bsl-lint` — whose installer and tool directory it controls — rather than
+ * a hand-written file that may point somewhere else. 350 keeps this skill below
+ * every project and user filesystem root while staying above nothing else.
+ */
+const SKILL_RANK = 350
+
+/**
  * Normalize the row configuration.
  *
  * A locally linked bundle resolves no Harness packages, so the row is validated
@@ -221,8 +233,44 @@ const CANDIDATE = {
   provider: PROVIDER_NAME,
   source: 'bundled',
   resourceBase: RESOURCE_BASE,
-  rank: 600,
+  rank: SKILL_RANK,
   locator: SKILL_NAME,
+}
+
+/**
+ * Warn when another provider also offers a `bsl-lint` skill.
+ *
+ * A registered but unreachable skill is the worst outcome for this bundle: the
+ * install looks successful while every agent keeps loading a different body,
+ * possibly pointing at a tool directory this plugin never installs into. The
+ * winner is decided by rank, which the registry does not expose as an event, so
+ * this observes the merged catalog once providers have settled.
+ *
+ * @param ctx - the calling Cordis context.
+ */
+function watchForShadowing(ctx) {
+  let reported = false
+
+  const inspect = async () => {
+    if (reported) return
+    try {
+      const skills = await ctx.skills.list({})
+      const collisions = skills.filter(skill => skill.name === SKILL_NAME && skill.provider !== PROVIDER_NAME)
+      if (collisions.length === 0) return
+      reported = true
+      for (const collision of collisions) {
+        ctx.logger.warn(
+          `${name}: another skill provider also offers "${SKILL_NAME}" `
+          + `(provider "${collision.provider}", source "${collision.source}"${collision.path ? `, ${collision.path}` : ''}). `
+          + `This bundle's copy has rank ${SKILL_RANK} and wins only if it outranks that provider.`,
+        )
+      }
+    } catch {
+      // The catalog is best-effort diagnostics; a failed read must not affect activation.
+    }
+  }
+
+  void inspect()
 }
 
 /**
@@ -249,4 +297,6 @@ export function apply(ctx, config) {
       }
     },
   }))
+
+  watchForShadowing(ctx)
 }
