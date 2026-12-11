@@ -11,7 +11,7 @@
 
 import { access, readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { delimiter, dirname, join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const PROVIDER_NAME = '1c-bsl-lint'
@@ -147,34 +147,31 @@ async function exists(path) {
 }
 
 /**
- * Check whether a `java` command is runnable without spawning it.
- *
- * Only a `PATH` lookup is performed, which is enough to tell the agent whether
- * it must install a JDK first. A configured absolute path is checked directly.
- *
- * @param command - the configured java command.
- * @returns whether an executable of that name was found.
+ * Read the mode record the installer writes.
+ * @param toolDir - resolved tool directory.
+ * @returns the recorded mode and runtime path, or `null` when not installed.
  */
-async function javaLooksAvailable(command) {
-  if (command.includes('/') || command.includes('\\')) return await exists(command)
-  const raw = process.env.PATH ?? ''
-  const extensions = process.platform === 'win32' ? ['.exe', '.cmd', '.bat', ''] : ['']
-  for (const entry of raw.split(delimiter)) {
-    if (entry.length === 0) continue
-    for (const extension of extensions) {
-      if (await exists(join(entry, `${command}${extension}`))) return true
+async function readInstalledMode(toolDir) {
+  try {
+    const raw = await readFile(join(toolDir, 'mode.json'), 'utf8')
+    const parsed = JSON.parse(raw)
+    return {
+      // The installer records the mode in the casing of its `-Mode` parameter.
+      mode: typeof parsed.mode === 'string' ? parsed.mode.toLowerCase() : null,
+      runtime: typeof parsed.runtime === 'string' ? parsed.runtime : null,
     }
+  } catch {
+    return null
   }
-  return false
 }
 
 /**
  * Compose the skill body for this installation.
  *
- * The body always carries the setup path, because the analyzer is a Java
+ * The body always carries the setup path, because the analyzer is a binary
  * distribution that cannot be bundled into a Node package. When the tools are
- * already present the setup paragraph is delivered as a short confirmation
- * instead of an instruction.
+ * already present the setup paragraph is delivered as a short confirmation of
+ * the installed mode instead of an instruction.
  *
  * @param config - resolved plugin configuration.
  * @returns the markdown skill body.
@@ -186,32 +183,47 @@ async function buildSkillBody(config) {
   const launcher = join(toolDir, 'Invoke-BslCheck.ps1')
 
   const launcherPresent = await exists(launcher)
-  const javaPresent = await javaLooksAvailable(config.javaCommand)
-  const ready = launcherPresent && javaPresent
+  const installed = launcherPresent ? await readInstalledMode(toolDir) : null
+  const ready = launcherPresent && installed?.mode !== null && installed !== null
 
-  const status = ready
-    ? [
-      '**Инструменты на месте.** Обёртка и java найдены — можно сразу запускать проверку.',
+  let status
+  if (!ready) {
+    status = [
+      '**Перед первым запуском инструменты нужно установить.** Готовой обёртки',
+      `\`${launcher}\` пока нет.`,
       '',
-      `- обёртка: \`${launcher}\``,
-      `- java: \`${config.javaCommand}\``,
-    ].join('\n')
-    : [
-      '**Перед первым запуском инструменты нужно установить.** В каталоге обёртки пока нет',
-      `готового к работе BSL Language Server или не найдена команда \`${config.javaCommand}\`.`,
-      '',
-      'Попроси пользователя выполнить одну команду (нужен PowerShell и JDK 11+; каталог инструментов:',
+      'Попроси пользователя выполнить одну команду (нужен PowerShell; каталог инструментов:',
       `\`${toolDir}\`):`,
       '',
       '```powershell',
       `pwsh -NoProfile -File '${installScript}' -ToolDir '${toolDir}'`,
       '```',
       '',
-      'Скрипт скачивает релиз BSL Language Server, распаковывает его, кладёт рядом обёртку',
-      '`Invoke-BslCheck.ps1` и файл настроек `.bsl-language-server.json`. Ничего не запускай за',
-      'пользователя: установка обращается к сети. Если JDK отсутствует, скажи об этом: анализатору',
-      'нужна java 11 или новее.',
+      'Java **не требуется**: установщик сам выберет автономную сборку со встроенной средой',
+      'выполнения (около 160 МБ). Если в PATH уже есть Java 21 или новее, он поставит меньшую',
+      'сборку на 124 МБ и включит синтаксис-помощник платформы 1С. Ничего не запускай за',
+      'пользователя: установка обращается к сети.',
     ].join('\n')
+  } else if (installed.mode === 'standalone') {
+    status = [
+      '**Инструменты на месте, режим `standalone` (встроенная среда выполнения).**',
+      'Java не нужна, проверка запускается сразу.',
+      '',
+      `- обёртка: \`${launcher}\``,
+      `- сборка: \`${installed.runtime}\``,
+      '',
+      'Помни про ограничение этого режима: синтаксис-помощник платформы 1С не загружается,',
+      'поэтому диагностика `UnusedLocalMethod` (невызываемые методы) не срабатывает.',
+    ].join('\n')
+  } else {
+    status = [
+      '**Инструменты на месте, режим `jar`.**',
+      '',
+      `- обёртка: \`${launcher}\``,
+      `- JAR: \`${installed.runtime}\``,
+      `- java: \`${config.javaCommand}\``,
+    ].join('\n')
+  }
 
   return renderTemplate(template, {
     TOOL_STATUS: status,
