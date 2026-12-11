@@ -47,7 +47,8 @@ param(
     [string]$Mode = 'Auto',
     [string]$Version = '1.0.7',
     [switch]$Force,
-    [switch]$SkipJavaCheck
+    [switch]$SkipJavaCheck,
+    [switch]$Check
 )
 
 $ErrorActionPreference = 'Stop'
@@ -55,6 +56,10 @@ Set-StrictMode -Version Latest
 
 # Java 21 is the real floor: the JAR carries Build-Jdk-Spec 21 and Spring Boot 4.1.0.
 $script:MinimumJavaMajor = 21
+
+# Bumped whenever the generated launcher changes shape. The installed launcher
+# carries it so a stale copy can be detected instead of silently running on.
+$script:LauncherTemplateVersion = '1.4.0'
 $script:Force = $Force
 
 function Write-Step {
@@ -427,27 +432,36 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 # A launcher failure must not be confused with "findings present": the wrapper
-# reports findings as 1, so internal faults use 2 and a distinct marker file is
-# written for the installer's self-test to read.
+# reports findings as 1, so internal faults use 2. Callers tell the failure kinds
+# apart from the `reason` field rather than from prose: `temp` (no writable
+# temporary directory), `runtime` (analyzer or java missing), `path`, `report`.
 $script:LauncherFault = 2
-trap {
-    Write-Host "СБОЙ ОБЁРТКИ: $($_.Exception.Message)" -ForegroundColor Red
+$script:FailReason = 'internal'
+
+function Exit-WithFault {
+    param([string]$Reason, [string]$Message)
+
+    if ($Message) { Write-Host "СБОЙ ОБЁРТКИ: $Message" -ForegroundColor Red }
+    Write-Output ("BSLCHECK code=2 reason={0} findings=0 contexts=0 complete=false report=" -f $Reason)
     exit 2
+}
+
+trap {
+    Exit-WithFault -Reason $script:FailReason -Message $_.Exception.Message
 }
 
 __MODE__
 __RUNTIME__
+__TEMPLATE_VERSION__
 
 $configuration = Join-Path $toolDir '.bsl-language-server.json'
 if (-not (Test-Path $configuration)) {
-    Write-Error "Конфигурация не найдена: $configuration"
-    exit 2
+    Exit-WithFault -Reason 'runtime' -Message "Конфигурация не найдена: $configuration"
 }
 
 $target = Resolve-Path -Path $Path -ErrorAction SilentlyContinue
 if (-not $target) {
-    Write-Error "Путь не найден: $Path"
-    exit 2
+    Exit-WithFault -Reason 'path' -Message "Путь не найден: $Path"
 }
 $targetPath = $target.Path
 
@@ -519,8 +533,7 @@ if ($scanDrive -and $standardTempDrive -and ($scanDrive -ieq $standardTempDrive)
     }
 
     if (-not $tempOverride) {
-        Write-Error "Ни один временный каталог не доступен для записи. Проверены: $($candidates -join '; '). Анализатор распаковывает туда синтаксис-помощник платформы 1С, без этого анализ будет неполным."
-        exit 2
+        Exit-WithFault -Reason 'temp' -Message "Ни один временный каталог не доступен для записи. Проверены: $($candidates -join '; '). Анализатор распаковывает туда синтаксис-помощник платформы 1С, без этого анализ будет неполным."
     }
     $tempNote = "подмена TEMP на $tempOverride (штатный $standardTemp на другом диске с исходниками)"
 }
@@ -531,11 +544,30 @@ if ($tempOverride) {
     $environment['TMP'] = $tempOverride
 }
 
-if (-not $OutDir) {
+# The analyzer does not create the output directory and dies with
+# JacksonIOException when it is missing, so the launcher creates it first and
+# verifies it is actually writable rather than merely present.
+$outDirWasDefaulted = -not $OutDir
+if ($outDirWasDefaulted) {
     $OutDir = Join-Path $toolDir ('reports\' + (Get-Date -Format 'yyyy-MM-dd_HH-mm-ss'))
 }
-New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+try {
+    New-Item -ItemType Directory -Force -Path $OutDir -ErrorAction Stop | Out-Null
+} catch {
+    Exit-WithFault -Reason 'report' -Message "Не удалось создать каталог отчётов: $OutDir ($($_.Exception.Message))"
+}
+if (-not (Test-WritableDirectory -Path $OutDir)) {
+    Exit-WithFault -Reason 'report' -Message "Каталог отчётов недоступен для записи: $OutDir"
+}
 $OutDir = (Resolve-Path -Path $OutDir).Path
+
+# The default lives in the tool directory, which is outside the session
+# workspace — under a sandbox that is exactly where the write fails. The path is
+# reported so the caller can redirect with -OutDir on the next run.
+if ($outDirWasDefaulted) {
+    Write-Host "Отчёты по умолчанию: $OutDir" -ForegroundColor DarkGray
+    Write-Host '    если запись туда запрещена песочницей, укажите -OutDir в рабочей папке' -ForegroundColor DarkGray
+}
 
 $arguments = @(
     'analyze',
@@ -650,8 +682,7 @@ foreach ($line in $analyzerOutput) {
 
 $jsonReport = Join-Path $OutDir 'bsl-json.json'
 if (-not (Test-Path $jsonReport)) {
-    Write-Error "Анализатор не создал отчёт ($jsonReport). Код возврата: $exitCode"
-    exit 2
+    Exit-WithFault -Reason 'report' -Message "Анализатор не создал отчёт ($jsonReport). Код возврата: $exitCode"
 }
 
 $report = Get-Content -Path $jsonReport -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -743,6 +774,10 @@ Write-Host "Отчёты: $OutDir" -ForegroundColor DarkGray
 
 # Codes: 0 clean and complete, 1 findings, 2 launch failure, 3 report exists but
 # the analysis is incomplete.
+#
+# Incompleteness outranks findings: a report that lost the platform-aware
+# diagnostics cannot be trusted for its verdict, so "3" must not be masked by
+# the "1" a partial report happens to satisfy.
 $failed = $false
 foreach ($finding in $findings) {
     $level = if ($levels.ContainsKey($finding.Severity)) { $levels[$finding.Severity] } else { 0 }
@@ -750,13 +785,21 @@ foreach ($finding in $findings) {
 }
 
 $finalCode = 0
-if ($failed) { $finalCode = 1 } elseif (-not $analysisComplete) { $finalCode = 3 }
+$reason = 'ok'
+if (-not $analysisComplete) {
+    $finalCode = 3
+    $reason = 'contexts'
+} elseif ($failed) {
+    $finalCode = 1
+    $reason = 'findings'
+}
 
 # One machine-readable line lets callers assert on the outcome without parsing
 # prose or scraping the colored host output, which `Write-Host` keeps out of the
-# success stream entirely.
-Write-Output ("BSLCHECK code={0} findings={1} contexts={2} complete={3} report={4}" -f `
-    $finalCode, $total, $contextCount, ($(if ($analysisComplete) { 'true' } else { 'false' })), $OutDir)
+# success stream entirely. `reason` names the cause: `contexts` for an
+# incomplete analysis, `findings` for a tripped -FailOn threshold.
+Write-Output ("BSLCHECK code={0} reason={1} findings={2} contexts={3} complete={4} report={5}" -f `
+    $finalCode, $reason, $total, $contextCount, ($(if ($analysisComplete) { 'true' } else { 'false' })), $OutDir)
 
 exit $finalCode
 '@
@@ -770,8 +813,7 @@ exit $finalCode
         $modeLine = "  `$toolDir = '$ToolDir'`n  `$mode = 'jar (системная java)'"
         $runtimeLine = "  `$java = Get-Command '$JavaCommand' -ErrorAction SilentlyContinue`n"
         $runtimeLine += "  if (-not `$java) {`n"
-        $runtimeLine += "      Write-Error 'java не найдена в PATH, а установлен jar-режим. Переустановите инструменты с -Mode Standalone.'`n"
-        $runtimeLine += "      exit 2`n"
+        $runtimeLine += "      Exit-WithFault -Reason 'runtime' -Message 'java не найдена в PATH, а установлен jar-режим. Переустановите инструменты с -Mode Standalone.'`n"
         $runtimeLine += "  }`n"
         # The JAR carries Build-Jdk-Spec 21 and Spring Boot 4.1.0. Java 8 or 11
         # would fail with an opaque JVM error, so the major version is checked
@@ -788,8 +830,7 @@ exit $finalCode
   if ($majorMatch.Success) {
       $major = [int]$majorMatch.Groups[1].Value
       if ($major -lt 21) {
-          Write-Error "jar-режим требует Java 21+, а в PATH java $major. Переустановите инструменты с -Mode Standalone: там своя среда выполнения."
-          exit 2
+          Exit-WithFault -Reason 'runtime' -Message "jar-режим требует Java 21+, а в PATH java $major. Переустановите инструменты с -Mode Standalone: там своя среда выполнения."
       }
   }
 '@
@@ -798,7 +839,12 @@ exit $finalCode
         $runtimeLine += "  `$jar = '$RuntimePath'"
     }
 
+    # The generated launcher records the template generation that produced it.
+    # A copy left over from an older plugin has no marker (or an older one), which
+    # is how a stale launcher silently kept running after the plugin was upgraded.
+    $launcherVersionLine = "`n# Template generation: $script:LauncherTemplateVersion"
     $launcher = $launcher.Replace('__MODE__', $modeLine).Replace('__RUNTIME__', $runtimeLine)
+    $launcher = $launcher.Replace('__TEMPLATE_VERSION__', $launcherVersionLine)
 
     # A quoted .exe path needs the call operator via a scriptblock-free array; the
     # jar mode prepends the JVM flags.
@@ -857,6 +903,45 @@ function Write-SampleModule {
 $resolvedToolDir = Resolve-ToolDir -Requested $ToolDir
 Write-Step "Каталог инструментов: $resolvedToolDir"
 New-Item -ItemType Directory -Force -Path $resolvedToolDir | Out-Null
+
+# A plugin upgrade does not touch the generated launcher: only running this
+# installer does. `-Check` reports that drift without downloading or rewriting
+# anything, so a stale launcher is diagnosed rather than silently trusted.
+if ($Check) {
+    $launcherPath = Join-Path $resolvedToolDir 'Invoke-BslCheck.ps1'
+    $modePath = Join-Path $resolvedToolDir 'mode.json'
+    $problems = New-Object System.Collections.Generic.List[string]
+
+    if (-not (Test-Path $launcherPath)) {
+        $problems.Add("обёртка отсутствует: $launcherPath")
+    } else {
+        $marker = Select-String -Path $launcherPath -Pattern '^# Template generation: (\S+)$' -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+        if (-not $marker) {
+            $problems.Add('обёртка без маркера версии — она создана до 1.4.0, переустановите инструменты')
+        } else {
+            $found = $marker.Matches[0].Groups[1].Value
+            if ($found -ne $script:LauncherTemplateVersion) {
+                $problems.Add("обёртка от шаблона $found, а ожидается $($script:LauncherTemplateVersion) — переустановите инструменты")
+            }
+        }
+    }
+
+    if (-not (Test-Path $modePath)) {
+        $problems.Add('mode.json отсутствует — состояние установки неизвестно')
+    }
+
+    if ($problems.Count -eq 0) {
+        Write-Host 'Установка согласована с шаблоном.' -ForegroundColor Green
+        exit 0
+    }
+
+    Write-Host 'Обнаружены расхождения:' -ForegroundColor Yellow
+    foreach ($problem in $problems) { Write-Host "  - $problem" -ForegroundColor Yellow }
+    Write-Host ''
+    Write-Host "Исправление: pwsh -NoProfile -File '$PSCommandPath' -ToolDir '$resolvedToolDir' -Force" -ForegroundColor Green
+    exit 1
+}
 
 Write-Step 'Выбор режима'
 $resolvedMode = Resolve-Mode -Requested $Mode -SkipJavaCheck:$SkipJavaCheck
