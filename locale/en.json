@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "1C BSL linting",
-    "description": "Adds the `bsl-lint` skill, which runs BSL Language Server over 1C:Enterprise (BSL) sources to find syntax errors, standard violations, dead code, query and transaction problems, and to report complexity metrics. Setup is manual: this bundle ships instructions only, not the analyzer. Before first use, run `assets/Install-BslLs.ps1` once from the plugin package (or ask the agent to). No Java is required: the installer picks a self-contained build with its own bundled runtime and downloads about 160 MB from GitHub into `~/.dsh/tools/dsh-1c-bsl-lint`. If a Java 21 or newer is already on PATH, it installs the smaller 124 MB jar build instead, which also enables the 1C platform syntax helper.",
+    "description": "Adds the `dsh-1c-bsl-lint` skill, which runs BSL Language Server over 1C:Enterprise (BSL) sources to find syntax errors, standard violations, dead code, query and transaction problems, and to report complexity metrics. Setup is manual: this bundle ships instructions only, not the analyzer. Before first use, run `assets/Install-BslLs.ps1` once from the plugin package (or ask the agent to). No Java is required: the installer picks a self-contained build with its own bundled runtime and downloads about 160 MB from GitHub into `~/.dsh/tools/dsh-1c-bsl-lint`. If a Java 21 or newer is already on PATH, it installs the smaller 124 MB jar build instead. Works in Windows PowerShell 5.1 and PowerShell 7.",
     "detail": "docs/DETAIL.md"
   }
 }

@@ -1,5 +1,5 @@
 /**
- * Bundled `bsl-lint` skill provider for DeepSeek Harness.
+ * Bundled `dsh-1c-bsl-lint` skill provider for DeepSeek Harness.
  *
  * Contributes one runtime skill that tells the agent how to run BSL Language
  * Server against 1C:Enterprise (BSL) sources. The skill body is assembled at
@@ -15,7 +15,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const PROVIDER_NAME = '1c-bsl-lint'
-const SKILL_NAME = 'bsl-lint'
+const SKILL_NAME = 'dsh-1c-bsl-lint'
 const PACKAGE_DIR = dirname(fileURLToPath(import.meta.url))
 const TEMPLATE_URL = new URL('./assets/SKILL.md', import.meta.url)
 const ASSETS_DIR = fileURLToPath(new URL('./assets/', import.meta.url))
@@ -32,11 +32,9 @@ const RESOURCE_BASE = { kind: 'directory', path: ASSETS_DIR }
  * Skill precedence rank.
  *
  * The registry sorts candidates ascending, so a lower rank wins a duplicate
- * name. The filesystem provider's user root (`<dshHome>/skills`) uses 400, and
- * this bundle must beat it: a user who installs the plugin expects the plugin's
- * own `bsl-lint` — whose installer and tool directory it controls — rather than
- * a hand-written file that may point somewhere else. 350 keeps this skill below
- * every project and user filesystem root while staying above nothing else.
+ * name. The filesystem provider's user root (`<dshHome>/skills`) uses 400, so
+ * 350 keeps this bundle's copy winning over a hand-written file of the same
+ * name, whose paths may point at a directory this plugin never installs into.
  */
 const SKILL_RANK = 350
 
@@ -192,17 +190,19 @@ async function buildSkillBody(config) {
       '**Перед первым запуском инструменты нужно установить.** Готовой обёртки',
       `\`${launcher}\` пока нет.`,
       '',
-      'Попроси пользователя выполнить одну команду (нужен PowerShell; каталог инструментов:',
+      'Попроси пользователя выполнить одну команду (каталог инструментов:',
       `\`${toolDir}\`):`,
       '',
       '```powershell',
       `pwsh -NoProfile -File '${installScript}' -ToolDir '${toolDir}'`,
       '```',
       '',
-      'Java **не требуется**: установщик сам выберет автономную сборку со встроенной средой',
-      'выполнения (около 160 МБ). Если в PATH уже есть Java 21 или новее, он поставит меньшую',
-      'сборку на 124 МБ и включит синтаксис-помощник платформы 1С. Ничего не запускай за',
-      'пользователя: установка обращается к сети.',
+      'Работает и в Windows PowerShell 5.1, и в PowerShell 7. Java **не требуется**:',
+      'установщик сам выберет автономную сборку со встроенной средой выполнения',
+      '(около 160 МБ). Если в PATH уже есть Java 21 или новее, он поставит меньшую',
+      'сборку на 124 МБ. Ничего не запускай за пользователя: установка обращается к',
+      'сети, а каталог инструментов лежит вне рабочей папки — под песочницей DSH может',
+      'потребоваться доступ на запись в него.',
     ].join('\n')
   } else if (installed.mode === 'standalone') {
     status = [
@@ -211,9 +211,6 @@ async function buildSkillBody(config) {
       '',
       `- обёртка: \`${launcher}\``,
       `- сборка: \`${installed.runtime}\``,
-      '',
-      'Помни про ограничение этого режима: синтаксис-помощник платформы 1С не загружается,',
-      'поэтому диагностика `UnusedLocalMethod` (невызываемые методы) не срабатывает.',
     ].join('\n')
   } else {
     status = [
@@ -250,7 +247,7 @@ const CANDIDATE = {
 }
 
 /**
- * Warn when another provider also offers a `bsl-lint` skill.
+ * Warn when another provider also offers a `dsh-1c-bsl-lint` skill.
  *
  * A registered but unreachable skill is the worst outcome for this bundle: the
  * install looks successful while every agent keeps loading a different body,
@@ -286,7 +283,7 @@ function watchForShadowing(ctx) {
 }
 
 /**
- * Register the `bsl-lint` skill on `ctx.skills`.
+ * Register the `dsh-1c-bsl-lint` skill on `ctx.skills`.
  * @param ctx - the calling Cordis context.
  * @param config - validated row configuration.
  */

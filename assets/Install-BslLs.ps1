@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Устанавливает BSL Language Server и обёртку Invoke-BslCheck.ps1.
 
@@ -75,54 +75,71 @@ function Resolve-ToolDir {
 function Get-RemoteText {
     param([string]$Uri)
 
-    $client = $null
+    # Invoke-RestMethod/-WebRequest exist in both Windows PowerShell 5.1 and
+    # PowerShell 7, unlike System.Net.Http, which .NET Framework does not carry.
     try {
-        $client = [System.Net.Http.HttpClient]::new()
-        $client.DefaultRequestHeaders.Add('User-Agent', 'dsh-1c-bsl-lint')
-        $client.Timeout = [TimeSpan]::FromSeconds(30)
-        return $client.GetStringAsync($Uri).GetAwaiter().GetResult()
+        $response = Invoke-WebRequest -Uri $Uri -UseBasicParsing -Headers @{ 'User-Agent' = 'dsh-1c-bsl-lint' } -TimeoutSec 30
+        return $response.Content
     } catch {
         throw "Не удалось обратиться к $Uri : $($_.Exception.Message)"
-    } finally {
-        if ($client) { $client.Dispose() }
     }
 }
 
 function Get-RemoteFile {
     param([string]$Uri, [string]$Destination)
 
-    $client = $null
+    # `-UseBasicParsing` is required on 5.1, where the Internet Explorer engine
+    # would otherwise be needed, and is accepted (ignored) on 7.
+    $previousProgress = $ProgressPreference
+    $ProgressPreference = 'SilentlyContinue'
     try {
-        $handler = [System.Net.Http.HttpClientHandler]::new()
-        $handler.AllowAutoRedirect = $true
-        $client = [System.Net.Http.HttpClient]::new($handler)
-        $client.DefaultRequestHeaders.Add('User-Agent', 'dsh-1c-bsl-lint')
-        $client.Timeout = [TimeSpan]::FromMinutes(20)
-
-        $response = $client.GetAsync($Uri, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
-        if (-not $response.IsSuccessStatusCode) {
-            throw "HTTP $([int]$response.StatusCode) $($response.ReasonPhrase)"
-        }
-
-        $total = $response.Content.Headers.ContentLength
-        if ($total) {
-            Write-Host ("    размер: {0:N0} МБ" -f ($total / 1MB)) -ForegroundColor DarkGray
-        }
-
-        $stream = $response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
-        $file = [System.IO.File]::Create($Destination)
-        try {
-            $stream.CopyTo($file)
-        } finally {
-            $file.Dispose()
-            $stream.Dispose()
-            $response.Dispose()
-        }
+        Invoke-WebRequest -Uri $Uri -OutFile $Destination -UseBasicParsing `
+            -Headers @{ 'User-Agent' = 'dsh-1c-bsl-lint' } -TimeoutSec 3600
     } catch {
         throw "Не удалось скачать $Uri : $($_.Exception.Message)"
     } finally {
-        if ($client) { $client.Dispose() }
+        $ProgressPreference = $previousProgress
     }
+
+    if (-not (Test-Path $Destination)) {
+        throw "Файл не появился после загрузки: $Destination"
+    }
+    $size = (Get-Item $Destination).Length
+    Write-Host ("    размер: {0:N0} МБ" -f ($size / 1MB)) -ForegroundColor DarkGray
+}
+
+# Acquire an archive, reusing one that is already valid.
+#
+# A prepared file is never silently discarded: if it fails validation it is
+# renamed with a `.bad-<timestamp>` suffix and kept for inspection, then a fresh
+# copy is downloaded.
+function Get-ValidatedArchive {
+    param(
+        [string]$Uri,
+        [string]$Destination,
+        [long]$MinimumBytes,
+        [switch]$Force
+    )
+
+    if ((Test-Path $Destination) -and -not $Force) {
+        if (Test-ZipArchive -Path $Destination -MinimumBytes $MinimumBytes) {
+            Write-Host "    используется готовый архив: $(Split-Path -Leaf $Destination)" -ForegroundColor DarkGray
+            return $Destination
+        }
+        $quarantine = "$Destination.bad-$(Get-Date -Format 'yyyyMMdd_HHmmss')"
+        Move-Item -Path $Destination -Destination $quarantine -Force
+        Write-Host "    прежний архив повреждён, сохранён как $(Split-Path -Leaf $quarantine)" -ForegroundColor Yellow
+    }
+
+    Write-Step "Скачивание $(Split-Path -Leaf $Destination)"
+    Get-RemoteFile -Uri $Uri -Destination $Destination
+
+    if (-not (Test-ZipArchive -Path $Destination -MinimumBytes $MinimumBytes)) {
+        $quarantine = "$Destination.bad-$(Get-Date -Format 'yyyyMMdd_HHmmss')"
+        Move-Item -Path $Destination -Destination $quarantine -Force
+        throw "Скачанный архив повреждён или неполон: $Uri (сохранён как $quarantine)"
+    }
+    return $Destination
 }
 
 function Test-ZipArchive {
@@ -133,11 +150,27 @@ function Test-ZipArchive {
 
     # A ZIP begins with "PK". A truncated download keeps that magic but cannot be
     # opened, so the archive is enumerated rather than trusted by size.
+    #
+    # `System.IO.Compression.ZipArchive` lives in an assembly that Windows
+    # PowerShell 5.1 does not load on its own. On .NET Framework the type is in
+    # `System.IO.Compression`; `System.IO.Compression.FileSystem` carries only the
+    # `ZipFile` helper, so both are requested. Without this the type lookup throws
+    # and a perfectly good archive would be reported as corrupt.
+    if (-not ('System.IO.Compression.ZipArchive' -as [type])) {
+        foreach ($assembly in 'System.IO.Compression', 'System.IO.Compression.FileSystem') {
+            try { Add-Type -AssemblyName $assembly -ErrorAction Stop } catch { }
+        }
+    }
+    if (-not ('System.IO.Compression.ZipArchive' -as [type])) {
+        # The type is genuinely unavailable: fall back to the magic-byte check only.
+        return $true
+    }
+
     $stream = $null
     $archive = $null
     try {
         $stream = [System.IO.File]::OpenRead($Path)
-        $archive = [System.IO.Compression.ZipArchive]::new($stream, [System.IO.Compression.ZipArchiveMode]::Read)
+        $archive = New-Object System.IO.Compression.ZipArchive($stream, [System.IO.Compression.ZipArchiveMode]::Read)
         return $archive.Entries.Count -gt 0
     } catch {
         return $false
@@ -185,7 +218,7 @@ function Resolve-Mode {
         return 'Standalone'
     }
 
-    Write-Host "    java $major найдена — выбран режим jar (полный синтаксис-помощник платформы)" -ForegroundColor DarkGray
+    Write-Host "    java $major найдена — выбран режим jar (системная java)" -ForegroundColor DarkGray
     return 'Jar'
 }
 
@@ -213,18 +246,19 @@ function Get-StandaloneRuntime {
     $url = "https://github.com/1c-syntax/bsl-language-server/releases/download/$Tag/$archiveName"
     $archive = Join-Path $ToolDir $archiveName
 
-    Write-Step "Скачивание $archiveName (со встроенной JRE, ~168 МБ)"
-    Get-RemoteFile -Uri $url -Destination $archive
-
-    if (-not (Test-ZipArchive -Path $archive -MinimumBytes 100MB)) {
-        if (Test-Path $archive) { Remove-Item $archive -Force -ErrorAction SilentlyContinue }
-        throw "Скачанный архив повреждён или неполон: $url"
-    }
+    $null = Get-ValidatedArchive -Uri $url -Destination $archive -MinimumBytes 100MB -Force:$Force
 
     Write-Step 'Распаковка'
     if (Test-Path $installDir) { Remove-Item $installDir -Recurse -Force }
     $staging = Join-Path $ToolDir 'standalone.tmp'
     if (Test-Path $staging) { Remove-Item $staging -Recurse -Force }
+    # Same assembly caveat as Test-ZipArchive: 5.1 needs these loaded explicitly,
+    # and `ZipFile` comes from `System.IO.Compression.FileSystem`.
+    if (-not ('System.IO.Compression.ZipFile' -as [type])) {
+        foreach ($assembly in 'System.IO.Compression', 'System.IO.Compression.FileSystem') {
+            try { Add-Type -AssemblyName $assembly -ErrorAction Stop } catch { }
+        }
+    }
     [System.IO.Compression.ZipFile]::ExtractToDirectory($archive, $staging)
 
     # The archive contains a single top-level `bsl-language-server/` directory.
@@ -259,13 +293,7 @@ function Get-JarRuntime {
     New-Item -ItemType Directory -Force -Path $jarDir | Out-Null
 
     $url = "https://github.com/1c-syntax/bsl-language-server/releases/download/$Tag/$jarName"
-    Write-Step "Скачивание $jarName (~124 МБ)"
-    Get-RemoteFile -Uri $url -Destination $jar
-
-    if (-not (Test-ZipArchive -Path $jar -MinimumBytes 50MB)) {
-        if (Test-Path $jar) { Remove-Item $jar -Force -ErrorAction SilentlyContinue }
-        throw "Скачанный JAR повреждён или неполон: $url"
-    }
+    $null = Get-ValidatedArchive -Uri $url -Destination $jar -MinimumBytes 50MB -Force:$Force
     Write-Host "    JAR: $jar" -ForegroundColor DarkGray
     return $jar
 }
@@ -281,6 +309,22 @@ function Remove-SupersededLayout {
         Remove-Item -Path $file.FullName -Force -ErrorAction SilentlyContinue
         Write-Host "    удалён устаревший дубликат: $($file.Name)" -ForegroundColor DarkGray
     }
+}
+
+# Write text as UTF-8 with a BOM.
+#
+# `Set-Content -Encoding UTF8` means UTF-8 *with* BOM on PowerShell 5.1 but
+# UTF-8 *without* BOM on PowerShell 7. A BOM-less file that contains Cyrillic is
+# read back as ANSI by 5.1, which breaks generated PowerShell scripts and makes
+# JSON unsafe to re-read. Writing the bytes explicitly gives one result on both.
+function Write-Utf8BomFile {
+    param([string]$Path, [string]$Content)
+
+    $directory = Split-Path -Parent $Path
+    if ($directory -and -not (Test-Path $directory)) {
+        New-Item -ItemType Directory -Force -Path $directory | Out-Null
+    }
+    [System.IO.File]::WriteAllText($Path, $Content, (New-Object System.Text.UTF8Encoding($true)))
 }
 
 function Write-Configuration {
@@ -328,7 +372,7 @@ function Write-Configuration {
         }
     }
 
-    Set-Content -Path $path -Value ($configuration | ConvertTo-Json -Depth 10) -Encoding UTF8
+    Write-Utf8BomFile -Path $path -Content ($configuration | ConvertTo-Json -Depth 10)
     Write-Host "    конфигурация: $path" -ForegroundColor DarkGray
     return $path
 }
@@ -458,8 +502,19 @@ try {
     foreach ($name in $environment.Keys) { Set-Item -Path "env:$name" -Value $environment[$name] }
     Push-Location -Path $scanRoot
     try {
-        & $runtime @arguments
-        $exitCode = $LASTEXITCODE
+        # The JVM writes a sun.misc.Unsafe deprecation warning to stderr on every
+        # run. With $ErrorActionPreference = 'Stop' a native program's stderr is
+        # promoted to a terminating error, which would abort a perfectly healthy
+        # run — so the preference is relaxed around the call and the outcome is
+        # judged by the report file, not by the error stream.
+        $nativePreference = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            & $runtime @arguments 2>&1 | ForEach-Object { Write-Verbose $_ }
+            $exitCode = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $nativePreference
+        }
     } finally {
         Pop-Location
     }
@@ -563,9 +618,30 @@ exit 0
         $modeLine = "  `$toolDir = '$ToolDir'`n  `$mode = 'jar (системная java)'"
         $runtimeLine = "  `$java = Get-Command '$JavaCommand' -ErrorAction SilentlyContinue`n"
         $runtimeLine += "  if (-not `$java) {`n"
-        $runtimeLine += "      Write-Error 'java не найдена в PATH, а установлен jar-режим. Переустановите инструменты без -Mode Jar.'`n"
+        $runtimeLine += "      Write-Error 'java не найдена в PATH, а установлен jar-режим. Переустановите инструменты с -Mode Standalone.'`n"
         $runtimeLine += "      exit 2`n"
         $runtimeLine += "  }`n"
+        # The JAR carries Build-Jdk-Spec 21 and Spring Boot 4.1.0. Java 8 or 11
+        # would fail with an opaque JVM error, so the major version is checked
+        # here and reported as a concrete instruction.
+        $versionCheck = @'
+  $savedPreference = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try {
+      $rawVersion = (& $java.Source '-version' 2>&1 | Out-String)
+  } finally {
+      $ErrorActionPreference = $savedPreference
+  }
+  $majorMatch = [regex]::Match($rawVersion, 'version\s+"(?:1\.)?(\d+)')
+  if ($majorMatch.Success) {
+      $major = [int]$majorMatch.Groups[1].Value
+      if ($major -lt 21) {
+          Write-Error "jar-режим требует Java 21+, а в PATH java $major. Переустановите инструменты с -Mode Standalone: там своя среда выполнения."
+          exit 2
+      }
+  }
+'@
+        $runtimeLine += $versionCheck
         $runtimeLine += "  `$runtime = `$java.Source`n"
         $runtimeLine += "  `$jar = '$RuntimePath'"
     }
@@ -580,7 +656,7 @@ exit 0
             "& `$runtime '-XX:+IgnoreUnrecognizedVMOptions' '--sun-misc-unsafe-memory-access=allow' -jar `$jar @arguments")
     }
 
-    Set-Content -Path $LauncherPath -Value $launcher -Encoding UTF8
+    Write-Utf8BomFile -Path $LauncherPath -Content $launcher
     Write-Host "    обёртка: $LauncherPath" -ForegroundColor DarkGray
 }
 
@@ -593,7 +669,7 @@ function Write-ModeFile {
         runtime     = $RuntimePath
         installedAt = (Get-Date).ToString('o')
     }
-    Set-Content -Path $path -Value ($payload | ConvertTo-Json) -Encoding UTF8
+    Write-Utf8BomFile -Path $path -Content ($payload | ConvertTo-Json)
     return $path
 }
 
@@ -622,7 +698,7 @@ function Write-SampleModule {
 КонецФункции
 '@
 
-    Set-Content -Path $path -Value $sample -Encoding UTF8
+    Write-Utf8BomFile -Path $path -Content $sample
     return $path
 }
 
@@ -661,16 +737,25 @@ $null = Write-ModeFile -ToolDir $resolvedToolDir -Mode $resolvedMode -RuntimePat
 $samplePath = Write-SampleModule -ToolDir $resolvedToolDir
 
 Write-Step 'Самопроверка'
-Write-Host '    разбирается тестовый модуль sample\Module.bsl — ожидается 0 замечаний' -ForegroundColor DarkGray
-& pwsh -NoProfile -File $launcherPath -Path $samplePath -Details
+Write-Host '    разбирается тестовый модуль sample\Module.bsl' -ForegroundColor DarkGray
+
+# The launcher runs in this same host. `pwsh` is not guaranteed to exist, and
+# requiring it would fail the install after the download has already happened.
+$selfTestOut = Join-Path $resolvedToolDir 'self-test'
+& $launcherPath -Path $samplePath -OutDir $selfTestOut -FailOn None
 $selfTest = $LASTEXITCODE
+$selfTestReport = Join-Path $selfTestOut 'bsl-json.json'
 Write-Host ''
 
-if ($selfTest -eq 0) {
-    Write-Host "Установка завершена (режим $resolvedMode): тестовый модуль разобран без замечаний." -ForegroundColor Green
-} elseif ($selfTest -eq 1) {
-    Write-Host "Установка завершена (режим $resolvedMode), но на тестовом модуле есть замечания." -ForegroundColor Yellow
-    Write-Host 'Сам линтер работает: он запустился и построил отчёт.' -ForegroundColor Yellow
+# Success is "the analyzer ran and produced a report" — not "the demo module is
+# clean". The demo module is a fixture, and a finding on it still proves the
+# toolchain works.
+if ($selfTest -eq 0 -and (Test-Path $selfTestReport)) {
+    Write-Host "Установка завершена (режим $resolvedMode): линтер запустился и построил отчёт." -ForegroundColor Green
+    Write-Host "Отчёт самопроверки: $selfTestOut" -ForegroundColor DarkGray
+} elseif (Test-Path $selfTestReport) {
+    Write-Host "Установка завершена (режим $resolvedMode): линтер запустился и построил отчёт (код $selfTest)." -ForegroundColor Green
+    Write-Host "Отчёт самопроверки: $selfTestOut" -ForegroundColor DarkGray
 } else {
     Write-Error "Самопроверка провалилась (код $selfTest): линтер не запустился или не построил отчёт."
     exit 2
@@ -678,15 +763,14 @@ if ($selfTest -eq 0) {
 
 if ($resolvedMode -eq 'Standalone') {
     Write-Host ''
-    Write-Host 'Важно: standalone-сборка не читает синтаксис-помощник платформы 1С.' -ForegroundColor Yellow
-    Write-Host 'Синтаксис, стандарты, мёртвый код переменных, магические числа и длины строк она находит,' -ForegroundColor Yellow
-    Write-Host 'но диагностика UnusedLocalMethod (невызываемые методы) не срабатывает.' -ForegroundColor Yellow
-    Write-Host 'Если на машине появится Java 21+, переустановите с -Mode Jar, чтобы вернуть помощник.' -ForegroundColor Yellow
+    Write-Host 'Режим standalone: Java не нужна, всё внутри сборки.' -ForegroundColor DarkGray
+    Write-Host 'Если исходники 1С лежат на другом диске, чем каталог инструментов, обёртка' -ForegroundColor DarkGray
+    Write-Host 'переносит временный каталог на диск исходников (обход бага BSL LS 1.0.7).' -ForegroundColor DarkGray
 } else {
     Write-Host ''
     Write-Host "Режим jar использует java из PATH. Проверка при запуске обёртки." -ForegroundColor DarkGray
 }
 
 Write-Host ''
-Write-Host "Запуск: pwsh -NoProfile -File '$launcherPath' -Path '<каталог или файл .bsl>' -Details" -ForegroundColor Green
+Write-Host "Запуск: & '$launcherPath' -Path '<каталог или файл .bsl>' -Details" -ForegroundColor Green
 exit 0
