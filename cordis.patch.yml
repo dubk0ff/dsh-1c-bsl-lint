@@ -1,0 +1,6 @@
+- insert:
+    - id: skill-1c-bsl-lint
+      name: dsh-1c-bsl-lint
+      config:
+        toolDir: null
+        javaCommand: java

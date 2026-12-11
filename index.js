@@ -1,0 +1,252 @@
+/**
+ * Bundled `bsl-lint` skill provider for DeepSeek Harness.
+ *
+ * Contributes one runtime skill that tells the agent how to run BSL Language
+ * Server against 1C:Enterprise (BSL) sources. The skill body is assembled at
+ * load time so the paths it prints are the paths this installation actually
+ * resolved, rather than the paths of the machine the package was authored on.
+ *
+ * @module dsh-1c-bsl-lint
+ */
+
+import { access, readFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { delimiter, dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const PROVIDER_NAME = '1c-bsl-lint'
+const SKILL_NAME = 'bsl-lint'
+const PACKAGE_DIR = dirname(fileURLToPath(import.meta.url))
+const TEMPLATE_URL = new URL('./assets/SKILL.md', import.meta.url)
+const ASSETS_DIR = fileURLToPath(new URL('./assets/', import.meta.url))
+
+const DEFAULT_TOOL_DIR_NAME = 'dsh-1c-bsl-lint'
+
+const DESCRIPTION = 'Проверка кода 1С (BSL) линтером BSL Language Server: статический анализ модулей, разбор замечаний по номерам стандартов v8std, проверка синтаксиса, метрики сложности. Используй, когда написан или изменён код на встроенном языке 1С и его нужно проверить перед отдачей пользователю, когда пользователь просит «проверь модуль», «прогони линтер», «есть ли ошибки», «соответствует ли стандартам», либо когда разбирается конкретное замечание BSL LS (код диагностики вида UnusedLocalMethod, LineLength, MissingCodeTryCatchEx).'
+
+const WHEN_TO_USE = 'Написан или изменён код 1С (BSL); нужно проверить модуль перед отдачей, разобрать замечание линтера, получить метрики сложности или убедиться в отсутствии синтаксических ошибок.'
+
+const RESOURCE_BASE = { kind: 'directory', path: ASSETS_DIR }
+
+/**
+ * Normalize the row configuration.
+ *
+ * A locally linked bundle resolves no Harness packages, so the row is validated
+ * here instead of through a `Config` schema. A wrong type is reported once at
+ * activation rather than failing the whole plugin.
+ *
+ * @param ctx - the calling context, used for diagnostics.
+ * @param config - the raw `config` mapping from the Loader row.
+ * @returns the resolved configuration.
+ */
+function resolveConfig(ctx, config) {
+  const toolDir = config?.toolDir ?? null
+  const javaCommand = config?.javaCommand ?? 'java'
+
+  if (toolDir !== null && typeof toolDir !== 'string') {
+    ctx.logger.warn(`${name}: toolDir must be a string or null; using the default tool directory`)
+  }
+  if (typeof javaCommand !== 'string' || javaCommand.length === 0) {
+    ctx.logger.warn(`${name}: javaCommand must be a non-empty string; using "java"`)
+  }
+
+  return {
+    toolDir: typeof toolDir === 'string' ? toolDir : null,
+    javaCommand: typeof javaCommand === 'string' && javaCommand.length > 0 ? javaCommand : 'java',
+  }
+}
+
+/** Cordis plugin name. */
+export const name = 'skill-1c-bsl-lint'
+
+/** The skill registry this provider contributes to. */
+export const inject = ['skills']
+
+/**
+ * Expand a leading `~` and resolve the path.
+ * @param value - configured or default path.
+ * @returns the absolute path for this machine.
+ */
+function expandHome(value) {
+  if (value === '~') return homedir()
+  if (value.startsWith('~/') || value.startsWith('~\\')) {
+    return join(homedir(), value.slice(2))
+  }
+  return resolve(value)
+}
+
+/**
+ * Resolve the tool directory this installation should use.
+ *
+ * An explicit `toolDir` always wins. Otherwise prefer `$DSH_1C_BSL_LINT_HOME`,
+ * then the per-user Harness tool root, so a machine that installed the linting
+ * tools once keeps one copy across profiles.
+ *
+ * @param config - resolved plugin configuration.
+ * @returns the absolute tool directory.
+ */
+function resolveToolDir(config) {
+  if (typeof config.toolDir === 'string' && config.toolDir.length > 0) {
+    return expandHome(config.toolDir)
+  }
+  const fromEnvironment = process.env.DSH_1C_BSL_LINT_HOME
+  if (typeof fromEnvironment === 'string' && fromEnvironment.length > 0) {
+    return expandHome(fromEnvironment)
+  }
+  return join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'tools', DEFAULT_TOOL_DIR_NAME)
+}
+
+/**
+ * Render an environment-variable lookup the skill body can quote back.
+ * @param name - variable name.
+ * @returns the variable's value, or the empty string when unset.
+ */
+function environmentHint(name) {
+  const value = process.env[name]
+  return typeof value === 'string' && value.length > 0 ? value : ''
+}
+
+/**
+ * Substitute the placeholders a skill body may use.
+ * @param template - the skill body template, with `{{TOKEN}}` placeholders.
+ * @param values - replacement text per token.
+ * @returns the skill body with every recognised token replaced.
+ */
+function renderTemplate(template, values) {
+  let rendered = template
+  for (const [token, value] of Object.entries(values)) {
+    rendered = rendered.replaceAll(`{{${token}}}`, value)
+  }
+  return rendered
+}
+
+/**
+ * Whether a path currently exists.
+ * @param path - candidate path.
+ * @returns whether the path is readable.
+ */
+async function exists(path) {
+  try {
+    await access(path)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Check whether a `java` command is runnable without spawning it.
+ *
+ * Only a `PATH` lookup is performed, which is enough to tell the agent whether
+ * it must install a JDK first. A configured absolute path is checked directly.
+ *
+ * @param command - the configured java command.
+ * @returns whether an executable of that name was found.
+ */
+async function javaLooksAvailable(command) {
+  if (command.includes('/') || command.includes('\\')) return await exists(command)
+  const raw = process.env.PATH ?? ''
+  const extensions = process.platform === 'win32' ? ['.exe', '.cmd', '.bat', ''] : ['']
+  for (const entry of raw.split(delimiter)) {
+    if (entry.length === 0) continue
+    for (const extension of extensions) {
+      if (await exists(join(entry, `${command}${extension}`))) return true
+    }
+  }
+  return false
+}
+
+/**
+ * Compose the skill body for this installation.
+ *
+ * The body always carries the setup path, because the analyzer is a Java
+ * distribution that cannot be bundled into a Node package. When the tools are
+ * already present the setup paragraph is delivered as a short confirmation
+ * instead of an instruction.
+ *
+ * @param config - resolved plugin configuration.
+ * @returns the markdown skill body.
+ */
+async function buildSkillBody(config) {
+  const toolDir = resolveToolDir(config)
+  const template = await readFile(TEMPLATE_URL, 'utf8')
+  const installScript = join(PACKAGE_DIR, 'assets', 'Install-BslLs.ps1')
+  const launcher = join(toolDir, 'Invoke-BslCheck.ps1')
+
+  const launcherPresent = await exists(launcher)
+  const javaPresent = await javaLooksAvailable(config.javaCommand)
+  const ready = launcherPresent && javaPresent
+
+  const status = ready
+    ? [
+      '**Инструменты на месте.** Обёртка и java найдены — можно сразу запускать проверку.',
+      '',
+      `- обёртка: \`${launcher}\``,
+      `- java: \`${config.javaCommand}\``,
+    ].join('\n')
+    : [
+      '**Перед первым запуском инструменты нужно установить.** В каталоге обёртки пока нет',
+      `готового к работе BSL Language Server или не найдена команда \`${config.javaCommand}\`.`,
+      '',
+      'Попроси пользователя выполнить одну команду (нужен PowerShell и JDK 11+; каталог инструментов:',
+      `\`${toolDir}\`):`,
+      '',
+      '```powershell',
+      `pwsh -NoProfile -File '${installScript}' -ToolDir '${toolDir}'`,
+      '```',
+      '',
+      'Скрипт скачивает релиз BSL Language Server, распаковывает его, кладёт рядом обёртку',
+      '`Invoke-BslCheck.ps1` и файл настроек `.bsl-language-server.json`. Ничего не запускай за',
+      'пользователя: установка обращается к сети. Если JDK отсутствует, скажи об этом: анализатору',
+      'нужна java 11 или новее.',
+    ].join('\n')
+
+  return renderTemplate(template, {
+    TOOL_STATUS: status,
+    TOOL_DIR: toolDir,
+    LAUNCHER: launcher,
+    JAVA_COMMAND: config.javaCommand,
+    INSTALL_SCRIPT: installScript,
+    DSH_1C_BSL_LINT_HOME: environmentHint('DSH_1C_BSL_LINT_HOME'),
+    ASSETS_DIR,
+  })
+}
+
+/** Skill summary that never changes for the life of the plugin. */
+const CANDIDATE = {
+  name: SKILL_NAME,
+  description: DESCRIPTION,
+  whenToUse: WHEN_TO_USE,
+  invocation: { modelInvocable: true, userInvocable: true },
+  provider: PROVIDER_NAME,
+  source: 'bundled',
+  resourceBase: RESOURCE_BASE,
+  rank: 600,
+  locator: SKILL_NAME,
+}
+
+/**
+ * Register the `bsl-lint` skill on `ctx.skills`.
+ * @param ctx - the calling Cordis context.
+ * @param config - validated row configuration.
+ */
+export function apply(ctx, config) {
+  const resolved = resolveConfig(ctx, config)
+
+  ctx.skills.registerProvider(() => ({
+    name: PROVIDER_NAME,
+    list: () => Promise.resolve([CANDIDATE]),
+    async get() {
+      return {
+        name: CANDIDATE.name,
+        description: CANDIDATE.description,
+        whenToUse: CANDIDATE.whenToUse,
+        invocation: CANDIDATE.invocation,
+        provider: CANDIDATE.provider,
+        source: CANDIDATE.source,
+        resourceBase: RESOURCE_BASE,
+        content: await buildSkillBody(resolved),
+      }
+    },
+  }))
+}

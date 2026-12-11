@@ -1,0 +1,35 @@
+{
+  "name": "dsh-1c-bsl-lint",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Проверка кода 1С (BSL) линтером BSL Language Server через скилл `bsl-lint` для DeepSeek Harness.",
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "assets",
+    "docs",
+    "locale/*.json",
+    "icon.svg"
+  ],
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "dsh-plugin",
+    "1c",
+    "bsl",
+    "bsl-language-server",
+    "skill"
+  ],
+  "license": "MIT",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

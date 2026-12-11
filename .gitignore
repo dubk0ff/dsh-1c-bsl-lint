@@ -1,0 +1,13 @@
+# Отчёты линтера и локальные инструменты
+reports/
+*.log
+
+# Node
+node_modules/
+package-lock.json
+
+# Редакторы и ОС
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
