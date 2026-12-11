@@ -451,26 +451,84 @@ if (-not $target) {
 }
 $targetPath = $target.Path
 
-# JVM is asked for its temp directory on the same drive as the scan root: in 1.0.7
-# the platform syntax helper fails with "'other' has different root" when its own
-# unpack directory and the sources live on different drives.
 $scanRoot = if (Test-Path -Path $targetPath -PathType Container) {
     $targetPath
 } else {
     Split-Path -Parent $targetPath
 }
-$scanDrive = [System.IO.Path]::GetPathRoot($scanRoot)
-$sameDriveTemp = Join-Path $scanDrive 'Temp\bsl-ls'
-try {
-    New-Item -ItemType Directory -Force -Path $sameDriveTemp -ErrorAction Stop | Out-Null
-} catch {
-    $sameDriveTemp = $null
+
+# The 1.0.7 analyzer fails with "'other' has different root" when it unpacks the
+# platform syntax helper to a temporary directory on a different drive than the
+# workspace. The workaround is therefore only needed when the roots actually
+# differ; applying it unconditionally used to point the analyzer at an
+# unwritable directory, which silently cost every platform-dependent diagnostic.
+function Get-DriveRoot {
+    param([string]$Path)
+
+    try {
+        $full = [System.IO.Path]::GetFullPath($Path)
+        return [System.IO.Path]::GetPathRoot($full)
+    } catch {
+        return $null
+    }
+}
+
+# A directory is usable only if a non-empty file can actually be written into it:
+# `New-Item` succeeds in directories whose ACL grants create but not write.
+function Test-WritableDirectory {
+    param([string]$Path)
+
+    if (-not $Path) { return $false }
+    try {
+        if (-not (Test-Path -Path $Path)) {
+            New-Item -ItemType Directory -Force -Path $Path -ErrorAction Stop | Out-Null
+        }
+        $probe = Join-Path $Path ('probe-' + [guid]::NewGuid().ToString('N') + '.tmp')
+        [System.IO.File]::WriteAllBytes($probe, (New-Object byte[] 4096))
+        Remove-Item -Path $probe -Force -ErrorAction SilentlyContinue
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+$scanDrive = Get-DriveRoot -Path $scanRoot
+$standardTemp = if ($env:TEMP) { $env:TEMP } else { [System.IO.Path]::GetTempPath() }
+$standardTempDrive = Get-DriveRoot -Path $standardTemp
+
+$tempOverride = $null
+$tempNote = $null
+
+if ($scanDrive -and $standardTempDrive -and ($scanDrive -ieq $standardTempDrive)) {
+    # Same drive: the bug does not reproduce, so the standard TEMP stays in use.
+    $tempNote = "штатный TEMP ($standardTemp) на одном диске с исходниками — подмена не нужна"
+} else {
+    # Different drives: try candidates in order and take the first writable one,
+    # preferring a directory on the workspace drive so the unpack stays same-root.
+    $candidates = @()
+    if ($scanDrive) { $candidates += (Join-Path $scanDrive 'Temp\bsl-ls'); $candidates += (Join-Path $scanDrive 'bsl-ls-tmp') }
+    if ($env:LOCALAPPDATA) { $candidates += (Join-Path $env:LOCALAPPDATA 'Temp\bsl-ls') }
+    if ($standardTemp) { $candidates += $standardTemp }
+    $candidates += (Join-Path $toolDir 'tmp')
+
+    foreach ($candidate in $candidates) {
+        if (Test-WritableDirectory -Path $candidate) {
+            $tempOverride = $candidate
+            break
+        }
+    }
+
+    if (-not $tempOverride) {
+        Write-Error "Ни один временный каталог не доступен для записи. Проверены: $($candidates -join '; '). Анализатор распаковывает туда синтаксис-помощник платформы 1С, без этого анализ будет неполным."
+        exit 2
+    }
+    $tempNote = "подмена TEMP на $tempOverride (штатный $standardTemp на другом диске с исходниками)"
 }
 
 $environment = @{}
-if ($sameDriveTemp) {
-    $environment['TEMP'] = $sameDriveTemp
-    $environment['TMP'] = $sameDriveTemp
+if ($tempOverride) {
+    $environment['TEMP'] = $tempOverride
+    $environment['TMP'] = $tempOverride
 }
 
 if (-not $OutDir) {
@@ -492,12 +550,13 @@ foreach ($reporter in ($Reporters -split ',' | Where-Object { $_.Trim() })) {
 
 Write-Host "Режим: $mode" -ForegroundColor DarkGray
 Write-Host "Сканируется: $scanRoot" -ForegroundColor DarkGray
-if ($sameDriveTemp) {
-    Write-Host "Временный каталог: $sameDriveTemp" -ForegroundColor DarkGray
+if ($tempNote) {
+    Write-Host "Временный каталог: $tempNote" -ForegroundColor DarkGray
 }
 
 $savedTemp = $env:TEMP
 $savedTmp = $env:TMP
+$analyzerOutput = New-Object System.Collections.Generic.List[string]
 try {
     foreach ($name in $environment.Keys) { Set-Item -Path "env:$name" -Value $environment[$name] }
     Push-Location -Path $scanRoot
@@ -507,10 +566,18 @@ try {
         # promoted to a terminating error, which would abort a perfectly healthy
         # run — so the preference is relaxed around the call and the outcome is
         # judged by the report file, not by the error stream.
+        #
+        # The output is still captured: the analyzer reports platform-context
+        # loading only on its stream, and losing that line silently hides a
+        # partial analysis.
         $nativePreference = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         try {
-            & $runtime @arguments 2>&1 | ForEach-Object { Write-Verbose $_ }
+            & $runtime @arguments 2>&1 | ForEach-Object {
+                $line = [string]$_
+                $analyzerOutput.Add($line)
+                Write-Verbose $line
+            }
             $exitCode = $LASTEXITCODE
         } finally {
             $ErrorActionPreference = $nativePreference
@@ -521,6 +588,64 @@ try {
 } finally {
     $env:TEMP = $savedTemp
     $env:TMP = $savedTmp
+}
+
+# The helper unpack directory, the extraction fragments, and the JVM perf-data
+# directory are the analyzer's own artifacts: they carry its naming, not the
+# user's, so reclaiming them is safe in the standard TEMP too. Anything else in
+# the directory is left untouched.
+function Clear-AnalyzerTemp {
+    param([string]$Path)
+
+    if (-not $Path -or -not (Test-Path $Path)) { return }
+
+    $reclaimed = 0
+    $bytes = 0
+    foreach ($item in @(Get-ChildItem -Path $Path -Force -ErrorAction SilentlyContinue)) {
+        $isAnalyzerArtifact = ($item.Name -like 'bsl-context-*') `
+            -or ($item.Name -like 'packBlock*') `
+            -or ($item.Name -like 'hsperfdata_*')
+        if (-not $isAnalyzerArtifact) { continue }
+
+        # Only empty context directories are removed: a directory that still holds
+        # files may belong to a run in flight.
+        if ($item.PSIsContainer) {
+            $children = @(Get-ChildItem -Path $item.FullName -Recurse -Force -ErrorAction SilentlyContinue)
+            if ($children.Count -gt 0) { continue }
+        } elseif ($item.Length) {
+            $bytes += $item.Length
+        }
+
+        Remove-Item -Path $item.FullName -Recurse -Force -ErrorAction SilentlyContinue
+        $reclaimed++
+    }
+
+    if ($reclaimed -gt 0) {
+        Write-Host ("    очищено во временном каталоге: {0} объектов, {1:N1} МБ" -f $reclaimed, ($bytes / 1MB)) -ForegroundColor DarkGray
+    }
+}
+
+$contextCount = 0
+foreach ($line in $analyzerOutput) {
+    $loaded = [regex]::Match($line, 'Loaded (\d+) platform contexts')
+    if ($loaded.Success) { $contextCount = [int]$loaded.Groups[1].Value }
+}
+
+# Reclaim the analyzer's own unpack artifacts. The overridden directory is wholly
+# the launcher's, and the standard TEMP is where the same artifacts accumulate
+# when the roots already share a drive; `Clear-AnalyzerTemp` removes only names
+# that carry the analyzer's prefix, so nothing of the user's is touched.
+if ($tempOverride) {
+    Clear-AnalyzerTemp -Path $tempOverride
+}
+$standardTempForCleanup = if ($env:TEMP) { $env:TEMP } else { [System.IO.Path]::GetTempPath() }
+if ($standardTempForCleanup -and (-not $tempOverride -or ($standardTempForCleanup -ine $tempOverride))) {
+    Clear-AnalyzerTemp -Path $standardTempForCleanup
+}
+
+$platformContextsFailed = $false
+foreach ($line in $analyzerOutput) {
+    if ($line -match 'Failed to load platform contexts') { $platformContextsFailed = $true }
 }
 
 $jsonReport = Join-Path $OutDir 'bsl-json.json'
@@ -576,6 +701,23 @@ $total = $counts.Values | Measure-Object -Sum | Select-Object -ExpandProperty Su
 Write-Host ''
 Write-Host "Замечаний: $total  (Error $($counts.Error), Warning $($counts.Warning), Information $($counts.Information), Hint $($counts.Hint))"
 
+# Platform contexts decide whether the platform-aware diagnostics can run at all.
+# Without them the report is not merely smaller: an absent UnusedLocalMethod
+# proves nothing, so the incompleteness is stated and made machine-readable.
+$analysisComplete = -not $platformContextsFailed -and $contextCount -gt 0
+if ($analysisComplete) {
+    Write-Host "Контексты платформы 1С: $contextCount загружено" -ForegroundColor DarkGray
+} else {
+    $reason = if ($platformContextsFailed) { 'не удалось распаковать синтаксис-помощник' } else { 'анализатор не сообщил о загрузке контекстов' }
+    Write-Host ''
+    Write-Host 'ВНИМАНИЕ: контексты платформы 1С не загружены — анализ неполный.' -ForegroundColor Yellow
+    Write-Host "  причина: $reason" -ForegroundColor Yellow
+    Write-Host '  не работают диагностики, зависящие от синтаксис-помощника: прежде всего' -ForegroundColor Yellow
+    Write-Host '  UnusedLocalMethod. Отсутствие такого замечания НЕ доказывает, что код чист.' -ForegroundColor Yellow
+    if ($tempNote) { Write-Host "  временный каталог: $tempNote" -ForegroundColor Yellow }
+    Write-Host '  проверьте право записи во временный каталог; см. раздел про TEMP в скилле.' -ForegroundColor Yellow
+}
+
 if ($Details -and $findings.Count -gt 0) {
     Write-Host ''
     foreach ($finding in ($findings | Sort-Object File, Line, Column)) {
@@ -599,14 +741,24 @@ if ($Metrics) {
 Write-Host ''
 Write-Host "Отчёты: $OutDir" -ForegroundColor DarkGray
 
+# Codes: 0 clean and complete, 1 findings, 2 launch failure, 3 report exists but
+# the analysis is incomplete.
 $failed = $false
 foreach ($finding in $findings) {
     $level = if ($levels.ContainsKey($finding.Severity)) { $levels[$finding.Severity] } else { 0 }
     if ($threshold -gt 0 -and $level -ge $threshold) { $failed = $true; break }
 }
 
-if ($failed) { exit 1 }
-exit 0
+$finalCode = 0
+if ($failed) { $finalCode = 1 } elseif (-not $analysisComplete) { $finalCode = 3 }
+
+# One machine-readable line lets callers assert on the outcome without parsing
+# prose or scraping the colored host output, which `Write-Host` keeps out of the
+# success stream entirely.
+Write-Output ("BSLCHECK code={0} findings={1} contexts={2} complete={3} report={4}" -f `
+    $finalCode, $total, $contextCount, ($(if ($analysisComplete) { 'true' } else { 'false' })), $OutDir)
+
+exit $finalCode
 '@
 
     # `$runtime` is a call operator target: either a quoted path to the .exe or the
