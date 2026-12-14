@@ -59,7 +59,7 @@ $script:MinimumJavaMajor = 21
 
 # Bumped whenever the generated launcher changes shape. The installed launcher
 # carries it so a stale copy can be detected instead of silently running on.
-$script:LauncherTemplateVersion = '1.4.0'
+$script:LauncherTemplateVersion = '1.5.0'
 $script:Force = $Force
 
 function Write-Step {
@@ -319,9 +319,12 @@ function Remove-SupersededLayout {
 # Write text as UTF-8 with a BOM.
 #
 # `Set-Content -Encoding UTF8` means UTF-8 *with* BOM on PowerShell 5.1 but
-# UTF-8 *without* BOM on PowerShell 7. A BOM-less file that contains Cyrillic is
-# read back as ANSI by 5.1, which breaks generated PowerShell scripts and makes
-# JSON unsafe to re-read. Writing the bytes explicitly gives one result on both.
+# UTF-8 *without* BOM on PowerShell 7. A BOM-less PowerShell script that contains
+# Cyrillic is read as ANSI by 5.1, which breaks parsing — so generated scripts
+# must carry the BOM.
+#
+# JSON is the opposite: `JSON.parse` in Node rejects a leading BOM outright, and
+# the plugin reads `mode.json` with it. Use `Write-Utf8JsonFile` for JSON.
 function Write-Utf8BomFile {
     param([string]$Path, [string]$Content)
 
@@ -330,6 +333,17 @@ function Write-Utf8BomFile {
         New-Item -ItemType Directory -Force -Path $directory | Out-Null
     }
     [System.IO.File]::WriteAllText($Path, $Content, (New-Object System.Text.UTF8Encoding($true)))
+}
+
+# Write JSON as UTF-8 *without* a BOM, so every JSON reader accepts it.
+function Write-Utf8JsonFile {
+    param([string]$Path, [string]$Content)
+
+    $directory = Split-Path -Parent $Path
+    if ($directory -and -not (Test-Path $directory)) {
+        New-Item -ItemType Directory -Force -Path $directory | Out-Null
+    }
+    [System.IO.File]::WriteAllText($Path, $Content, (New-Object System.Text.UTF8Encoding($false)))
 }
 
 function Write-Configuration {
@@ -377,7 +391,7 @@ function Write-Configuration {
         }
     }
 
-    Write-Utf8BomFile -Path $path -Content ($configuration | ConvertTo-Json -Depth 10)
+Write-Utf8JsonFile -Path $path -Content ($configuration | ConvertTo-Json -Depth 10)
     Write-Host "    конфигурация: $path" -ForegroundColor DarkGray
     return $path
 }
@@ -465,10 +479,27 @@ if (-not $target) {
 }
 $targetPath = $target.Path
 
-$scanRoot = if (Test-Path -Path $targetPath -PathType Container) {
-    $targetPath
-} else {
-    Split-Path -Parent $targetPath
+$isContainer = Test-Path -Path $targetPath -PathType Container
+$targetIsBsl = $targetPath -match '\.(bsl|os)$'
+
+# Passing a file the analyzer does not handle must fail instead of silently
+# widening the analysis to its parent directory: the caller would otherwise
+# receive findings for unrelated modules and never notice the substitution.
+if (-not $isContainer -and -not $targetIsBsl) {
+    Exit-WithFault -Reason 'path' -Message ("Файл не является модулем 1С (.bsl или .os): {0}. " -f $targetPath)
+        + 'Передайте каталог с исходниками либо файл .bsl/.os; расширять анализ до соседних модулей небезопасно.'
+}
+
+$scanRoot = if ($isContainer) { $targetPath } else { Split-Path -Parent $targetPath }
+
+# An empty directory leaves the analyzer with nothing to parse: the platform
+# warmup thread never starts, no context line is printed, and the missing
+# contexts would be misread as a permission problem. Report it as its own case.
+if ($isContainer) {
+    $moduleCount = @(Get-ChildItem -Path $scanRoot -Recurse -File -Include '*.bsl', '*.os' -ErrorAction SilentlyContinue).Count
+    if ($moduleCount -eq 0) {
+        Exit-WithFault -Reason 'empty' -Message "В каталоге нет модулей 1С (.bsl или .os): $scanRoot"
+    }
 }
 
 # The 1.0.7 analyzer fails with "'other' has different root" when it unpacks the
@@ -867,7 +898,7 @@ function Write-ModeFile {
         runtime     = $RuntimePath
         installedAt = (Get-Date).ToString('o')
     }
-    Write-Utf8BomFile -Path $path -Content ($payload | ConvertTo-Json)
+Write-Utf8JsonFile -Path $path -Content ($payload | ConvertTo-Json)
     return $path
 }
 

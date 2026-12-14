@@ -146,13 +146,19 @@ async function exists(path) {
 
 /**
  * Read the mode record the installer writes.
+ *
+ * The record is written without a BOM, but earlier versions wrote one and a
+ * leading `\uFEFF` makes `JSON.parse` throw — the record would then look absent
+ * and the skill would tell the agent to install tools that are already there.
+ * The marker is stripped rather than trusted either way.
+ *
  * @param toolDir - resolved tool directory.
  * @returns the recorded mode and runtime path, or `null` when not installed.
  */
 async function readInstalledMode(toolDir) {
   try {
     const raw = await readFile(join(toolDir, 'mode.json'), 'utf8')
-    const parsed = JSON.parse(raw)
+    const parsed = JSON.parse(raw.replace(/^\uFEFF/, ''))
     return {
       // The installer records the mode in the casing of its `-Mode` parameter.
       mode: typeof parsed.mode === 'string' ? parsed.mode.toLowerCase() : null,

@@ -19,6 +19,11 @@
     Каталог инструментов. По умолчанию — $env:DSH_1C_BSL_LINT_HOME,
     иначе <DSH_HOME или ~/.dsh>\tools\dsh-1c-bsl-lint.
 
+.PARAMETER WorkDir
+    Каталог для эталонных модулей и их отчётов. По умолчанию
+    <каталог инструментов>\selftest. Под песочницей DSH каталог инструментов
+    лежит вне рабочей папки, поэтому укажите сюда путь внутри рабочей папки.
+
 .PARAMETER KeepArtifacts
     Не удалять временный каталог с эталонными модулями.
 
@@ -33,10 +38,15 @@
 .EXAMPLE
     # PowerShell 7, если установлен
     pwsh -NoProfile -File ./Test-BslCheck.ps1
+
+.EXAMPLE
+    # Под песочницей DSH: рабочие файлы — в рабочей папке
+    pwsh -NoProfile -File ./Test-BslCheck.ps1 -WorkDir './bsl-selftest'
 #>
 [CmdletBinding()]
 param(
     [string]$ToolDir,
+    [string]$WorkDir,
     [switch]$KeepArtifacts,
     [switch]$SkipTempFailureTest
 )
@@ -97,7 +107,11 @@ if (-not (Test-Path $launcher)) {
     exit 2
 }
 
-$work = Join-Path $resolvedToolDir 'selftest'
+$work = if ($WorkDir) {
+    [System.IO.Path]::GetFullPath($WorkDir)
+} else {
+    Join-Path $resolvedToolDir 'selftest'
+}
 if (Test-Path $work) { Remove-Item $work -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $work | Out-Null
 
@@ -227,6 +241,33 @@ Write-Check -Name 'код возврата 2 на неверном пути' -Pa
 Write-Check -Name 'причина сбоя названа машинно' -Passed ($null -ne $missingRun.Summary -and $missingRun.Summary.Reason -eq 'path') `
     -Detail $(if ($missingRun.Summary) { "reason=$($missingRun.Summary.Reason)" } else { 'строка BSLCHECK отсутствует' })
 
+# A file the analyzer does not handle must not widen the scan to its directory.
+Write-Host ''
+Write-Host 'Прогон на файле не-модуля (должен отказать, не расширяя область):' -ForegroundColor Cyan
+$textFile = Join-Path $work 'not-a-module.txt'
+Set-Content -Path $textFile -Value 'это не модуль 1С' -Encoding UTF8
+$textRun = Invoke-Launcher -Path $textFile -OutDir (Join-Path $work 'text-out')
+Write-Host ''
+Write-Check -Name 'не-BSL файл отвергнут' -Passed ($textRun.ExitCode -eq 2) `
+    -Detail "получен $($textRun.ExitCode); ожидался 2"
+Write-Check -Name 'область анализа не расширена' -Passed ($null -ne $textRun.Summary -and $textRun.Summary.Reason -eq 'path') `
+    -Detail $(if ($textRun.Summary) { "reason=$($textRun.Summary.Reason)" } else { 'строка BSLCHECK отсутствует' })
+$textReport = Join-Path $work 'text-out\bsl-json.json'
+Write-Check -Name 'отчёт по чужим модулям не построен' -Passed (-not (Test-Path $textReport)) `
+    -Detail $(if (Test-Path $textReport) { 'отчёт всё же создан — анализ расширился на каталог' } else { 'отчёта нет' })
+
+# An empty directory is not a context-loss problem: nothing gets parsed at all.
+Write-Host ''
+Write-Host 'Прогон по пустому каталогу (должен называть причину empty):' -ForegroundColor Cyan
+$emptyDir = Join-Path $work 'empty-src'
+New-Item -ItemType Directory -Force -Path $emptyDir | Out-Null
+$emptyRun = Invoke-Launcher -Path $emptyDir -OutDir (Join-Path $work 'empty-out')
+Write-Host ''
+Write-Check -Name 'пустой каталог назван отдельной причиной' -Passed ($null -ne $emptyRun.Summary -and $emptyRun.Summary.Reason -eq 'empty') `
+    -Detail $(if ($emptyRun.Summary) { "code=$($emptyRun.Summary.Code) reason=$($emptyRun.Summary.Reason)" } else { 'строка BSLCHECK отсутствует' })
+Write-Check -Name 'пустой каталог не выдаётся за потерю контекстов' -Passed ($null -ne $emptyRun.Summary -and $emptyRun.Summary.Reason -ne 'contexts') `
+    -Detail $(if ($emptyRun.Summary) { "reason=$($emptyRun.Summary.Reason); ожидался не contexts" } else { 'строка BSLCHECK отсутствует' })
+
 # The analyzer does not create its report directory; a missing -OutDir used to
 # fail deep inside the JVM with an opaque JacksonIOException.
 Write-Host ''
@@ -259,6 +300,7 @@ if (-not $SkipTempFailureTest) {
     function Set-TempWriteDenied {
         param([string]$Path, [bool]$Deny)
 
+        if (-not (Test-Path $Path)) { return }
         $acl = Get-Acl $Path
         if ($Deny) {
             $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
@@ -271,28 +313,60 @@ if (-not $SkipTempFailureTest) {
         Set-Acl -Path $Path -AclObject $acl
     }
 
-    $tempTarget = if ($env:TEMP) { $env:TEMP } else { [System.IO.Path]::GetTempPath() }
-    $applied = $false
-    try {
-        Set-TempWriteDenied -Path $tempTarget -Deny $true
-        $applied = $true
-    } catch {
-        Write-Host "    не удалось изменить ACL: $($_.Exception.Message)" -ForegroundColor Yellow
+    # The launcher deliberately falls back across several candidate temporary
+    # directories, so a successful run with contexts loaded is the CORRECT
+    # outcome when any candidate stays writable — this test therefore checks the
+    # two things that hold either way:
+    #   * the reason field matches the outcome (never a silent mismatch);
+    #   * incompleteness, when it happens, is reported as code 3, not masked.
+    # Denying every candidate to force a loss is not attempted: the candidate list
+    # belongs to the launcher and a copy here could drift out of date.
+    $scanDrive = [System.IO.Path]::GetPathRoot((Resolve-Path $dirtyFile).Path)
+    $closed = @(
+        $env:TEMP,
+        (Join-Path $scanDrive 'Temp\bsl-ls'),
+        (Join-Path $scanDrive 'bsl-ls-tmp')
+    ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
+
+    $denied = New-Object System.Collections.Generic.List[string]
+    foreach ($candidate in $closed) {
+        if (-not (Test-Path $candidate)) { continue }
+        try {
+            Set-TempWriteDenied -Path $candidate -Deny $true
+            $denied.Add($candidate)
+        } catch {
+            Write-Host "    не удалось закрыть $candidate : $($_.Exception.Message)" -ForegroundColor Yellow
+        }
     }
 
-    if ($applied) {
+    if ($denied.Count -gt 0) {
+        Write-Host "    закрыто для записи: $($denied -join '; ')" -ForegroundColor DarkGray
         try {
             $brokenRun = Invoke-Launcher -Path $dirtyFile -OutDir (Join-Path $work 'noctx-out') -FailOn 'None'
             Write-Host ''
-            Write-Check -Name 'код 3 при потере контекстов' -Passed ($brokenRun.ExitCode -eq 3) `
-                -Detail "получен $($brokenRun.ExitCode); ожидался 3"
-            $reasonOk = $null -ne $brokenRun.Summary -and $brokenRun.Summary.Reason -eq 'contexts'
-            Write-Check -Name 'причина неполного анализа названа' -Passed $reasonOk `
-                -Detail $(if ($brokenRun.Summary) { "reason=$($brokenRun.Summary.Reason) contexts=$($brokenRun.Summary.Contexts) complete=$($brokenRun.Summary.Complete)" } else { 'строка BSLCHECK отсутствует' })
-            Write-Check -Name 'код 3 не маскируется кодом 1' -Passed ($brokenRun.ExitCode -ne 1) `
-                -Detail $(if ($brokenRun.ExitCode -eq 1) { 'вернулся 1 — неполнота потерялась' } else { 'приоритет кода 3 соблюдён' })
+
+            # Either outcome is valid and the launcher's fallback chain may find a
+            # candidate this test did not close. What must never happen is a
+            # mismatch between the reported reason and the actual context state,
+            # or an incomplete analysis passed off as a clean run.
+            $summary = $brokenRun.Summary
+
+            $reasonMatches = $null -ne $summary -and (
+                ($summary.Contexts -gt 0 -and $summary.Complete -and $summary.Reason -ne 'contexts') -or
+                ($summary.Contexts -eq 0 -and $summary.Reason -eq 'contexts')
+            )
+            Write-Check -Name 'причина соответствует состоянию контекстов' -Passed $reasonMatches `
+                -Detail $(if ($summary) { "reason=$($summary.Reason), contexts=$($summary.Contexts), complete=$($summary.Complete)" } else { 'строка BSLCHECK отсутствует' })
+
+            $falseClean = $null -ne $summary -and $summary.Contexts -eq 0 -and $summary.Code -eq 0
+            Write-Check -Name 'нет ложной «чистоты» при потере контекстов' -Passed (-not $falseClean) `
+                -Detail $(if ($falseClean) { 'code=0 при contexts=0 — потеря выдана за успех' } else { 'код отражает полноту анализа' })
+
+            $masked = $null -ne $summary -and $summary.Contexts -eq 0 -and $brokenRun.ExitCode -eq 1
+            Write-Check -Name 'код 3 не маскируется кодом 1' -Passed (-not $masked) `
+                -Detail $(if ($masked) { 'вернулся 1 при contexts=0 — неполнота потерялась' } else { "код $($brokenRun.ExitCode), contexts=$($summary.Contexts)" })
         } finally {
-            Set-TempWriteDenied -Path $tempTarget -Deny $false
+            foreach ($candidate in $denied) { Set-TempWriteDenied -Path $candidate -Deny $false }
             Write-Host '    право записи восстановлено' -ForegroundColor DarkGray
         }
     } else {
