@@ -108,12 +108,19 @@ function resolveToolDir(config) {
 
 /**
  * Render an environment-variable lookup the skill body can quote back.
+ *
+ * An unset variable yields prose rather than an empty string: the template wraps
+ * this value in backticks, and an empty replacement would leave a bare `` pair
+ * that reads as a broken document.
+ *
  * @param name - variable name.
- * @returns the variable's value, or the empty string when unset.
+ * @returns a sentence fragment naming the current value or its absence.
  */
 function environmentHint(name) {
   const value = process.env[name]
-  return typeof value === 'string' && value.length > 0 ? value : ''
+  return typeof value === 'string' && value.length > 0
+    ? `Сейчас она указывает на \`${value}\`.`
+    : 'Сейчас она не задана, поэтому используется значение по умолчанию.'
 }
 
 /**
@@ -142,6 +149,85 @@ async function exists(path) {
   } catch {
     return false
   }
+}
+
+/**
+ * Read the template generation the bundled installer produces.
+ *
+ * The expected value is read from the installer rather than repeated here, so a
+ * future template change cannot leave this comparison silently stale.
+ *
+ * @returns the template version, or `null` when it cannot be read.
+ */
+async function readExpectedTemplateVersion() {
+  try {
+    const source = await readFile(join(PACKAGE_DIR, 'assets', 'Install-BslLs.ps1'), 'utf8')
+    const match = source.match(/LauncherTemplateVersion\s*=\s*'([^']+)'/)
+    return match ? match[1] : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Read the template generation recorded inside an installed launcher.
+ *
+ * The marker was added in 1.4.0, so an older launcher reports `null`: that is
+ * exactly the stale case this check exists to surface.
+ *
+ * @param launcherPath - absolute path to the installed launcher.
+ * @returns the recorded version, or `null` when absent or unreadable.
+ */
+async function readLauncherTemplateVersion(launcherPath) {
+  try {
+    const source = await readFile(launcherPath, 'utf8')
+    const match = source.match(/^# Template generation:\s*(\S+)\s*$/m)
+    return match ? match[1] : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Compose the warning shown when the installed launcher predates the package.
+ *
+ * A plugin upgrade does not rewrite the generated launcher: only rerunning the
+ * installer does. The old copy keeps working, so the drift is invisible unless
+ * something reports it — which is how a launcher without the context checks ran
+ * unnoticed while the package already had them.
+ *
+ * @param launcher - absolute path to the installed launcher.
+ * @param found - template version recorded in that launcher, or `null`.
+ * @param expected - template version the package produces.
+ * @returns markdown lines to prepend to the status block.
+ */
+function staleLauncherWarning(launcher, found, expected) {
+  const detail = found === null
+    ? 'она создана до 1.4.0 и не содержит маркера версии'
+    : `она от шаблона ${found}, а пакет ставит ${expected}`
+
+  // The quoted command mixes forward slashes for the package path with the
+  // launcher's own directory; both are normalised so the copied command runs.
+  const installScriptPath = join(PACKAGE_DIR, 'assets', 'Install-BslLs.ps1').replace(/\\/g, '/')
+  const toolDir = dirname(launcher)
+
+  return [
+    '> **ВНИМАНИЕ: установленная обёртка устарела.**',
+    `> \`${launcher}\` — ${detail}.`,
+    '> Обновление плагина не перезаписывает обёртку: это делает только повторный запуск',
+    '> установщика. Пока он не выполнен, обёртка не знает про текущие коды возврата',
+    '> (`reason=`, код 3 при неполном анализе) и про проверку временного каталога, поэтому',
+    '> результат её прогонов может быть неполным без предупреждения.',
+    '>',
+    '> Попроси пользователя выполнить:',
+    '>',
+    '> ```powershell',
+    `> pwsh -NoProfile -File '${installScriptPath}' -ToolDir '${toolDir}' -Force`,
+    '> ```',
+    '>',
+    '> Проверить расхождение без переустановки: тот же скрипт с ключом `-Check`.',
+    '',
+  ]
 }
 
 /**
@@ -190,6 +276,20 @@ async function buildSkillBody(config) {
   const installed = launcherPresent ? await readInstalledMode(toolDir) : null
   const ready = launcherPresent && installed?.mode !== null && installed !== null
 
+  // The staleness check runs whenever a launcher is present, including the
+  // half-installed case: a launcher without a readable mode record is itself a
+  // reason to reinstall.
+  let staleWarning = []
+  if (launcherPresent) {
+    const [found, expected] = await Promise.all([
+      readLauncherTemplateVersion(launcher),
+      readExpectedTemplateVersion(),
+    ])
+    if (expected !== null && found !== expected) {
+      staleWarning = staleLauncherWarning(launcher, found, expected)
+    }
+  }
+
   let status
   if (!ready) {
     status = [
@@ -226,6 +326,10 @@ async function buildSkillBody(config) {
       `- JAR: \`${installed.runtime}\``,
       `- java: \`${config.javaCommand}\``,
     ].join('\n')
+  }
+
+  if (staleWarning.length > 0) {
+    status = [...staleWarning, status].join('\n')
   }
 
   return renderTemplate(template, {
